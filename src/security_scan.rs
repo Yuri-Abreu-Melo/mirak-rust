@@ -25,6 +25,8 @@ use crate::{
 const ROUTINATOR_ADVISORIES_URL: &str =
     "https://www.nlnetlabs.nl/projects/routinator/security-advisories/";
 const FORT_ADVISORIES_URL: &str = "https://nicmx.github.io/FORT-validator/CVE.html";
+const FORT_GITHUB_ADVISORIES_URL: &str =
+    "https://github.com/NICMx/FORT-validator/security/advisories";
 const OSV_QUERY_BATCH_URL: &str = "https://api.osv.dev/v1/querybatch";
 const SCAN_SNAPSHOT_SCHEMA_VERSION: u32 = 1;
 
@@ -87,7 +89,9 @@ struct PackageSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct VersionRange {
     minimum: Option<String>,
+    minimum_exclusive: Option<String>,
     maximum: Option<String>,
+    maximum_exclusive: Option<String>,
     exact: Option<String>,
     wildcard_prefix: Option<String>,
 }
@@ -1158,12 +1162,172 @@ async fn fetch_routinator_advisories(client: &reqwest::Client) -> Result<Vec<Adv
 
 async fn fetch_fort_advisories(client: &reqwest::Client) -> Result<Vec<Advisory>, String> {
     let html = fetch_text(client, FORT_ADVISORIES_URL, "Fort advisory page").await?;
-    let advisories = parse_fort_advisories(&html)?;
+    let mut advisories = parse_fort_advisories(&html)?;
+    match fetch_text(
+        client,
+        FORT_GITHUB_ADVISORIES_URL,
+        "Fort GitHub security advisory index",
+    )
+    .await
+    {
+        Ok(index) => {
+            let advisory_ids = parse_fort_github_advisory_ids(&index)?;
+            if advisory_ids.is_empty() {
+                println!("[WARN] No Fort GitHub security advisories were found in the repository index.");
+            }
+            for id in advisory_ids {
+                let url = format!("{FORT_GITHUB_ADVISORIES_URL}/{id}");
+                match fetch_text(client, &url, &format!("Fort advisory {id}")).await {
+                    Ok(html) => match parse_fort_github_advisory(&id, &url, &html) {
+                        Ok(Some(advisory)) => {
+                            if !advisories.iter().any(|existing| existing.id == advisory.id) {
+                                advisories.push(advisory);
+                            }
+                        }
+                        Ok(None) => println!(
+                            "[WARN] Fort GitHub advisory {id} has no supported affected-version range."
+                        ),
+                        Err(error) => println!(
+                            "[WARN] Could not parse Fort GitHub advisory {id}: {error}"
+                        ),
+                    },
+                    Err(error) => println!("[WARN] {error}"),
+                }
+            }
+        }
+        Err(error) => println!("[WARN] {error}"),
+    }
     println!(
         "[INFO] Parsed {} Fort advisories with affected-version ranges.",
         advisories.len()
     );
     Ok(advisories)
+}
+
+fn parse_fort_github_advisory_ids(html: &str) -> Result<Vec<String>, String> {
+    let link_regex = Regex::new(
+        r#"(?i)href=["']/NICMx/FORT-validator/security/advisories/(GHSA-[a-z0-9-]+)["']"#,
+    )
+    .map_err(|error| error.to_string())?;
+    let mut seen = HashSet::new();
+    Ok(link_regex
+        .captures_iter(html)
+        .filter_map(|capture| capture.get(1).map(|id| id.as_str().to_string()))
+        .filter(|id| seen.insert(id.clone()))
+        .collect())
+}
+
+fn parse_fort_github_advisory(
+    ghsa_id: &str,
+    url: &str,
+    html: &str,
+) -> Result<Option<Advisory>, String> {
+    let text = html_to_text(html)?;
+    let affected_text = section_between(&text, "Affected versions", "Patched versions");
+    let ranges = parse_fort_github_ranges(affected_text)?;
+    if ranges.is_empty() {
+        return Ok(None);
+    }
+
+    let title_regex = Regex::new(r"(?is)<title>\s*(.*?)\s*</title>")
+        .map_err(|error| error.to_string())?;
+    let summary = title_regex
+        .captures(html)
+        .and_then(|capture| capture.get(1))
+        .map(|title| {
+            title
+                .as_str()
+                .split(" · Advisory")
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        })
+        .filter(|title| !title.is_empty())
+        .unwrap_or_else(|| ghsa_id.to_string());
+    let cve_regex = Regex::new(r"CVE-\d{4}-\d+").map_err(|error| error.to_string())?;
+    let id = cve_regex
+        .find(&text)
+        .map(|capture| capture.as_str().to_string())
+        .unwrap_or_else(|| ghsa_id.to_string());
+    let patched_text = text
+        .find("Patched versions")
+        .map(|index| section_between(&text[index..], "Patched versions", "Description"))
+        .unwrap_or_default();
+    let fixed_version_regex = Regex::new(
+        r"[0-9]+(?:\.[0-9]+)+(?:-[0-9A-Za-z.-]+|\+[0-9A-Za-z.-]+|\.[A-Za-z][0-9A-Za-z.-]*)?",
+    )
+    .map_err(|error| error.to_string())?;
+    let fixed_version = fixed_version_regex
+        .find(patched_text)
+        .map(|version| version.as_str().to_string());
+    let description = text
+        .find("Patched versions")
+        .and_then(|index| text[index..].find("Description").map(|offset| index + offset))
+        .map(|index| text[index + "Description".len()..].trim().to_string())
+        .unwrap_or_else(|| text.clone());
+    let remediation = if patched_text.trim().is_empty() {
+        String::new()
+    } else {
+        format!("Patched versions: {}.", patched_text.trim())
+    };
+
+    Ok(Some(Advisory {
+        id,
+        product: "fort".to_string(),
+        summary,
+        description,
+        fixed_version,
+        remediation,
+        condition: None,
+        url: url.to_string(),
+        ranges,
+    }))
+}
+
+fn parse_fort_github_ranges(text: &str) -> Result<Vec<VersionRange>, String> {
+    let version = r"[0-9]+(?:\.[0-9]+)+(?:-[0-9A-Za-z.-]+|\+[0-9A-Za-z.-]+|\.[A-Za-z][0-9A-Za-z.-]*)?";
+    let constraints = Regex::new(&format!(r"(?i)(<=|>=|<|>)\s*v?({version})"))
+        .map_err(|error| error.to_string())?;
+    let mut range = VersionRange {
+        minimum: None,
+        minimum_exclusive: None,
+        maximum: None,
+        maximum_exclusive: None,
+        exact: None,
+        wildcard_prefix: None,
+    };
+    for capture in constraints.captures_iter(text) {
+        let operator = capture.get(1).map(|value| value.as_str()).unwrap_or_default();
+        let version = capture.get(2).map(|value| value.as_str().to_string());
+        match operator {
+            ">=" => range.minimum = version,
+            ">" => range.minimum_exclusive = version,
+            "<=" => range.maximum = version,
+            "<" => range.maximum_exclusive = version,
+            _ => {}
+        }
+    }
+    if range.minimum.is_some()
+        || range.minimum_exclusive.is_some()
+        || range.maximum.is_some()
+        || range.maximum_exclusive.is_some()
+    {
+        return Ok(vec![range]);
+    }
+
+    let exact = Regex::new(&format!(r"\b{version}\b")).map_err(|error| error.to_string())?;
+    Ok(exact
+        .find_iter(text)
+        .map(|version| VersionRange {
+            minimum: None,
+            minimum_exclusive: None,
+            maximum: None,
+            maximum_exclusive: None,
+            exact: Some(version.as_str().to_string()),
+            wildcard_prefix: None,
+        })
+        .collect())
 }
 
 fn parse_fort_advisories(html: &str) -> Result<Vec<Advisory>, String> {
@@ -1263,7 +1427,9 @@ fn parse_routinator_ranges(section: &str) -> Result<Vec<VersionRange>, String> {
     for capture in bounded.captures_iter(section) {
         ranges.push(VersionRange {
             minimum: capture.get(1).map(|value| value.as_str().to_string()),
+            minimum_exclusive: None,
             maximum: capture.get(2).map(|value| value.as_str().to_string()),
+            maximum_exclusive: None,
             exact: None,
             wildcard_prefix: None,
         });
@@ -1274,7 +1440,9 @@ fn parse_routinator_ranges(section: &str) -> Result<Vec<VersionRange>, String> {
     for capture in upper_bound.captures_iter(section) {
         ranges.push(VersionRange {
             minimum: None,
+            minimum_exclusive: None,
             maximum: capture.get(1).map(|value| value.as_str().to_string()),
+            maximum_exclusive: None,
             exact: None,
             wildcard_prefix: None,
         });
@@ -1285,7 +1453,9 @@ fn parse_routinator_ranges(section: &str) -> Result<Vec<VersionRange>, String> {
     for capture in wildcard.captures_iter(section) {
         ranges.push(VersionRange {
             minimum: None,
+            minimum_exclusive: None,
             maximum: None,
+            maximum_exclusive: None,
             exact: None,
             wildcard_prefix: capture.get(1).map(|value| format!("{}.", value.as_str())),
         });
@@ -1299,10 +1469,7 @@ fn parse_fort_advisory(id: &str, url: &str, text: &str) -> Result<Option<Advisor
         .find("patch")
         .unwrap_or(text.len());
     let affected_text = &text[..patch_index];
-    let ranges = parse_fort_ranges(affected_text)?;
-    if ranges.is_empty() {
-        return Ok(None);
-    }
+    let mut ranges = parse_fort_ranges(affected_text)?;
     let summary = affected_text
         .lines()
         .find(|line| !line.trim().is_empty())
@@ -1311,17 +1478,34 @@ fn parse_fort_advisory(id: &str, url: &str, text: &str) -> Result<Option<Advisor
         .to_string();
     let fix_regex = Regex::new(r"(?i)(?:released in Fort|Fort release)\s+([0-9]+(?:\.[0-9]+)+)")
         .map_err(|error| error.to_string())?;
-    let fixed_version = fix_regex
-        .captures(text)
-        .filter(|capture| {
-            let prefix = &text[..capture
-                .get(0)
-                .map(|value| value.start())
-                .unwrap_or_default()];
-            !prefix.to_ascii_lowercase().contains("scheduled")
-        })
+    let fix_capture = fix_regex.captures(text);
+    let is_scheduled = fix_capture.as_ref().is_some_and(|capture| {
+        let prefix = &text[..capture
+            .get(0)
+            .map(|value| value.start())
+            .unwrap_or_default()];
+        prefix.to_ascii_lowercase().contains("scheduled")
+    });
+    let release_version = fix_capture
+        .as_ref()
         .and_then(|capture| capture.get(1))
         .map(|value| value.as_str().to_string());
+    let fixed_version = (!is_scheduled).then(|| release_version.clone()).flatten();
+    if ranges.is_empty()
+        && let Some(release_version) = release_version
+    {
+        ranges.push(VersionRange {
+            minimum: None,
+            minimum_exclusive: None,
+            maximum: None,
+            maximum_exclusive: Some(release_version),
+            exact: None,
+            wildcard_prefix: None,
+        });
+    }
+    if ranges.is_empty() {
+        return Ok(None);
+    }
 
     Ok(Some(Advisory {
         id: id.to_string(),
@@ -1343,7 +1527,9 @@ fn parse_fort_ranges(text: &str) -> Result<Vec<VersionRange>, String> {
     for capture in through.captures_iter(text) {
         ranges.push(VersionRange {
             minimum: None,
+            minimum_exclusive: None,
             maximum: capture.get(1).map(|value| value.as_str().to_string()),
+            maximum_exclusive: None,
             exact: None,
             wildcard_prefix: None,
         });
@@ -1369,7 +1555,9 @@ fn parse_fort_ranges(text: &str) -> Result<Vec<VersionRange>, String> {
         {
             ranges.push(VersionRange {
                 minimum: None,
+                minimum_exclusive: None,
                 maximum: None,
+                maximum_exclusive: None,
                 exact: Some(version.to_string()),
                 wildcard_prefix: None,
             });
@@ -1379,8 +1567,14 @@ fn parse_fort_ranges(text: &str) -> Result<Vec<VersionRange>, String> {
 }
 
 fn html_to_text(html: &str) -> Result<String, String> {
+    let scripts = Regex::new(r"(?is)<script\b[^>]*>.*?</script>")
+        .map_err(|error| error.to_string())?;
+    let without_scripts = scripts.replace_all(html, " ");
+    let styles = Regex::new(r"(?is)<style\b[^>]*>.*?</style>")
+        .map_err(|error| error.to_string())?;
+    let without_non_content = styles.replace_all(&without_scripts, " ");
     let tags = Regex::new(r"(?s)<[^>]*>").map_err(|error| error.to_string())?;
-    let without_tags = tags.replace_all(html, " ");
+    let without_tags = tags.replace_all(&without_non_content, " ");
     let text = without_tags
         .replace("&nbsp;", " ")
         .replace("&amp;", "&")
@@ -1435,12 +1629,25 @@ impl VersionRange {
         {
             return false;
         }
+        if let Some(minimum_exclusive) = &self.minimum_exclusive
+            && !matches!(compare(version, minimum_exclusive), Ok(Cmp::Gt))
+        {
+            return false;
+        }
         if let Some(maximum) = &self.maximum
             && !matches!(compare(version, maximum), Ok(Cmp::Lt | Cmp::Eq))
         {
             return false;
         }
-        self.minimum.is_some() || self.maximum.is_some()
+        if let Some(maximum_exclusive) = &self.maximum_exclusive
+            && !matches!(compare(version, maximum_exclusive), Ok(Cmp::Lt))
+        {
+            return false;
+        }
+        self.minimum.is_some()
+            || self.minimum_exclusive.is_some()
+            || self.maximum.is_some()
+            || self.maximum_exclusive.is_some()
     }
 }
 
@@ -1593,10 +1800,70 @@ mod tests {
         let advisory = parse_fort_advisory(
             "CVE-2024-56170",
             "https://example.test/CVE.html",
-            "Fort 1.6.5-. Manifest metadata is not compared.\n\nPatch\nScheduled for Fort release 2.0.0.",
+            "Manifest metadata is not compared.\n\nPatch\nScheduled for Fort release 2.0.0.",
         )
         .unwrap();
-        assert_eq!(advisory.unwrap().fixed_version, None);
+        let advisory = advisory.unwrap();
+        assert_eq!(advisory.fixed_version, None);
+        assert!(advisory.ranges[0].matches("1.6.6"));
+        assert!(!advisory.ranges[0].matches("2.0.0"));
+    }
+
+    #[test]
+    fn fort_advisories_without_explicit_ranges_use_the_release_boundary() {
+        let released = parse_fort_advisory(
+            "CVE-2024-48943",
+            "https://example.test/CVE.html",
+            "Malicious rsync repositories can block Fort by drip-feeding repository objects.\n\nPatch\nCommit released in Fort 1.6.4.",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(released.fixed_version.as_deref(), Some("1.6.4"));
+        assert!(released.ranges[0].matches("1.6.3"));
+        assert!(!released.ranges[0].matches("1.6.4"));
+
+        let scheduled = parse_fort_advisory(
+            "CVE-2024-56169",
+            "https://example.test/CVE.html",
+            "Fort's cache provides insufficient fallbacking.\n\nPatch\nScheduled for Fort release 2.0.0.",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(scheduled.fixed_version, None);
+        assert!(scheduled.ranges[0].matches("1.6.6"));
+        assert!(!scheduled.ranges[0].matches("2.0.0"));
+    }
+
+    #[test]
+    fn fort_github_security_advisory_covers_cve_without_vendor_page_entry() {
+        let index = r#"
+            <a href="/NICMx/FORT-validator/security/advisories/GHSA-qfm3-577x-rh54">advisory</a>
+            <a href="/NICMx/FORT-validator/security/advisories/GHSA-qfm3-577x-rh54">duplicate</a>
+        "#;
+        assert_eq!(
+            parse_fort_github_advisory_ids(index).unwrap(),
+            vec!["GHSA-qfm3-577x-rh54"]
+        );
+
+        let detail = r#"
+            <title>RRDP Shared Snapshot Cache Poisoning in FORT-validator · Advisory · NICMx/FORT-validator · GitHub</title>
+            <h2>Affected versions</h2><p>&lt;=1.6.7</p>
+            <h2>Patched versions</h2><p>1.6.8</p>
+            <h2>Description</h2><p>CVE-2026-53499 describes the issue.</p>
+        "#;
+        let advisory = parse_fort_github_advisory(
+            "GHSA-qfm3-577x-rh54",
+            "https://github.com/NICMx/FORT-validator/security/advisories/GHSA-qfm3-577x-rh54",
+            detail,
+        )
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(advisory.id, "CVE-2026-53499");
+        assert_eq!(advisory.fixed_version.as_deref(), Some("1.6.8"));
+        assert!(advisory.ranges[0].matches("1.6.2"));
+        assert!(advisory.ranges[0].matches("1.6.7"));
+        assert!(!advisory.ranges[0].matches("1.6.8"));
     }
 
     #[test]

@@ -130,12 +130,15 @@ it performs the Routinator configuration and permission pre-check, discovers
 local Routinator and Fort installations, and runs the online advisory and OSV
 checks. Adding `--key-file` keeps this full scan and also enables the NVD check.
 
-Each scan fetches the official [NLnet Labs Routinator advisories](https://www.nlnetlabs.nl/projects/routinator/security-advisories/)
-and [NICMx Fort advisories](https://nicmx.github.io/FORT-validator/CVE.html)
-and checks their affected-version ranges. A version match is reported as an
+Each scan fetches advisories from [NLnet Labs](https://www.nlnetlabs.nl/projects/routinator/security-advisories/),
+[NICMx](https://nicmx.github.io/FORT-validator/CVE.html), and the [FORT-validator GitHub
+Security Advisories](https://github.com/NICMx/FORT-validator/security/advisories), then checks
+their affected-version ranges. A version match is reported as an
 affected-version match, not proof that the issue is exploitable; advisory
 conditions such as configuration options or build-time dependencies are
-included as evidence when available.
+included as evidence when available. When a Fort advisory gives only a released
+or scheduled fixed version, MIRAK treats earlier versions as affected and uses
+that version as an exclusive upper bound.
 
 For Rust dependencies, MIRAK reads a matching validator `Cargo.lock` or
 `cargo-auditable` metadata embedded in the validator binary, then queries
