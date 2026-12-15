@@ -1,0 +1,12 @@
+[servers]
+
+[servers.localhost]
+host = "localhost"
+port = "local"
+
+cpeNames = [
+    "cpe:2.3:a:nlnetlabs:routinator:0.15.3:*:*:*:*:*:*:*",
+    "cpe:2.3:a:nicmx:fort:1.6.2:*:*:*:*:*:*:*",
+    "cpe:2.3:a:nicmx:fort-validator:1.6.2:*:*:*:*:*:*:*",
+    "cpe:2.3:a:nicmx:fort_validator:1.6.2:*:*:*:*:*:*:*"
+]
